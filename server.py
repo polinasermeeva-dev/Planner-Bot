@@ -4,7 +4,7 @@ AI Task Planner Telegram Bot
 
 A single-file Flask service that:
   * Receives Telegram messages via webhook (instant, 24/7 replies).
-  * Uses the Anthropic API (Claude) to understand what the user wants
+  * Uses the OpenAI API (GPT) to understand what the user wants
     (add a task, mark it done, delete it, list tasks, or just chat)
     and turns that into structured actions.
   * Stores tasks in a local JSON file (data.json) organized into the
@@ -33,16 +33,17 @@ from flask_cors import CORS
 from apscheduler.schedulers.background import BackgroundScheduler
 
 try:
-    import anthropic
+    from openai import OpenAI
 except ImportError:  # pragma: no cover
-    anthropic = None
+    OpenAI = None
 
 # ---------------------------------------------------------------------------
 # Configuration (all via environment variables)
 # ---------------------------------------------------------------------------
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "").strip()
 API_SECRET = os.environ.get("API_SECRET", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")  # Telegram secret_token
@@ -60,7 +61,7 @@ SECTION_NAMES_RU = {
     "learn": "Что нужно изучить",
 }
 
-client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY) if (anthropic and ANTHROPIC_API_KEY) else None
+client = OpenAI(api_key=OPENAI_API_KEY) if (OpenAI and OPENAI_API_KEY) else None
 
 app = Flask(__name__)
 # The planner HTML page is opened as a local file:// page, so its requests
@@ -128,7 +129,7 @@ def tg_send(chat_id, text):
 
 
 # ---------------------------------------------------------------------------
-# Claude-powered message understanding
+# GPT-powered message understanding
 # ---------------------------------------------------------------------------
 
 SYSTEM_PROMPT = """Ты — личный ассистент по задачам пользователя в Telegram. Пользователь пишет тебе
@@ -157,37 +158,46 @@ due_at не задавай.
 
 TOOLS = [
     {
-        "name": "add_task",
-        "description": "Добавить новую задачу/напоминание в планировщик.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "section": {"type": "string", "enum": SECTIONS},
-                "text": {"type": "string", "description": "Текст задачи"},
-                "due_at": {
-                    "type": "string",
-                    "description": "ISO 8601 локальное время напоминания, если пользователь его назвал. Иначе не передавать поле.",
+        "type": "function",
+        "function": {
+            "name": "add_task",
+            "description": "Добавить новую задачу/напоминание в планировщик.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "section": {"type": "string", "enum": SECTIONS},
+                    "text": {"type": "string", "description": "Текст задачи"},
+                    "due_at": {
+                        "type": "string",
+                        "description": "ISO 8601 локальное время напоминания, если пользователь его назвал. Иначе не передавать поле.",
+                    },
                 },
+                "required": ["section", "text"],
             },
-            "required": ["section", "text"],
         },
     },
     {
-        "name": "complete_task",
-        "description": "Отметить задачу выполненной по её id.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"task_id": {"type": "string"}},
-            "required": ["task_id"],
+        "type": "function",
+        "function": {
+            "name": "complete_task",
+            "description": "Отметить задачу выполненной по её id.",
+            "parameters": {
+                "type": "object",
+                "properties": {"task_id": {"type": "string"}},
+                "required": ["task_id"],
+            },
         },
     },
     {
-        "name": "delete_task",
-        "description": "Удалить задачу по её id.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"task_id": {"type": "string"}},
-            "required": ["task_id"],
+        "type": "function",
+        "function": {
+            "name": "delete_task",
+            "description": "Удалить задачу по её id.",
+            "parameters": {
+                "type": "object",
+                "properties": {"task_id": {"type": "string"}},
+                "required": ["task_id"],
+            },
         },
     },
 ]
@@ -210,7 +220,7 @@ def tasks_context_block(data):
 
 def handle_user_message(chat_id, text):
     if client is None:
-        tg_send(chat_id, "Бот пока не настроен: не задан ANTHROPIC_API_KEY на сервере.")
+        tg_send(chat_id, "Бот пока не настроен: не задан OPENAI_API_KEY на сервере.")
         return
 
     with _lock:
@@ -221,40 +231,50 @@ def handle_user_message(chat_id, text):
             f"Сообщение пользователя: {text}"
         )
 
-        messages = [{"role": "user", "content": context}]
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": context},
+        ]
         actions_done = []
         reply_text = ""
 
         for _ in range(4):  # allow a few tool round-trips
-            resp = client.messages.create(
-                model="claude-sonnet-4-5",
+            resp = client.chat.completions.create(
+                model=OPENAI_MODEL,
                 max_tokens=1024,
-                system=SYSTEM_PROMPT,
                 tools=TOOLS,
                 messages=messages,
             )
 
-            tool_uses = [b for b in resp.content if b.type == "tool_use"]
-            text_blocks = [b.text for b in resp.content if b.type == "text"]
-            if text_blocks:
-                reply_text = " ".join(text_blocks)
+            msg = resp.choices[0].message
+            tool_calls = msg.tool_calls or []
+            if msg.content:
+                reply_text = msg.content
 
-            if not tool_uses:
+            if not tool_calls:
                 break
 
-            messages.append({"role": "assistant", "content": resp.content})
-            tool_results = []
-            for tu in tool_uses:
-                result = execute_action(data, tu.name, tu.input)
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": msg.content,
+                    "tool_calls": [tc.model_dump() for tc in tool_calls],
+                }
+            )
+            for tc in tool_calls:
+                try:
+                    params = json.loads(tc.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    params = {}
+                result = execute_action(data, tc.function.name, params)
                 actions_done.append(result)
-                tool_results.append(
+                messages.append(
                     {
-                        "type": "tool_result",
-                        "tool_use_id": tu.id,
+                        "role": "tool",
+                        "tool_call_id": tc.id,
                         "content": result,
                     }
                 )
-            messages.append({"role": "user", "content": tool_results})
 
         save_data(data)
 
