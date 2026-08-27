@@ -128,6 +128,28 @@ def tg_send(chat_id, text):
         print("Telegram send error:", e)
 
 
+def tg_get_file_bytes(file_id):
+    resp = requests.get(f"{TELEGRAM_API}/getFile", params={"file_id": file_id}, timeout=15)
+    resp.raise_for_status()
+    file_path = resp.json()["result"]["file_path"]
+    file_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
+    file_resp = requests.get(file_url, timeout=30)
+    file_resp.raise_for_status()
+    return file_resp.content, file_path
+
+
+def transcribe_voice(file_id):
+    """Download a Telegram voice/audio message and transcribe it with Whisper."""
+    audio_bytes, file_path = tg_get_file_bytes(file_id)
+    ext = file_path.rsplit(".", 1)[-1] if "." in file_path else "oga"
+    result = client.audio.transcriptions.create(
+        model="whisper-1",
+        file=(f"voice.{ext}", audio_bytes),
+        language="ru",
+    )
+    return (result.text or "").strip()
+
+
 # ---------------------------------------------------------------------------
 # GPT-powered message understanding
 # ---------------------------------------------------------------------------
@@ -381,6 +403,24 @@ def telegram_webhook():
 
     if chat_id != ADMIN_CHAT_ID:
         tg_send(chat_id, "Этот бот настроен для другого пользователя.")
+        return jsonify({"ok": True})
+
+    voice = message.get("voice") or message.get("audio")
+    if not text and voice:
+        if client is None:
+            tg_send(chat_id, "Бот пока не настроен: не задан OPENAI_API_KEY на сервере.")
+            return jsonify({"ok": True})
+        try:
+            text = transcribe_voice(voice["file_id"])
+        except Exception as e:
+            print("Voice transcription error:", e)
+            tg_send(chat_id, "Не получилось распознать голосовое сообщение, попробуйте написать текстом.")
+            return jsonify({"ok": True})
+        if not text:
+            tg_send(chat_id, "Не расслышала, что вы сказали — попробуйте ещё раз или напишите текстом.")
+            return jsonify({"ok": True})
+
+    if not text:
         return jsonify({"ok": True})
 
     if text.strip() == "/start":
